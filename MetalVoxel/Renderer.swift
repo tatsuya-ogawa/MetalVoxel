@@ -54,6 +54,11 @@ enum InteractionType {
     case projectile
 }
 
+enum MeshExtractionMode: Int {
+    case marchingCubes
+    case dualContour
+}
+
 struct Projectile {
     var position: SIMD3<Float> // Current World Position
     var targetModel: SIMD3<Float> // Target in Model Space
@@ -94,6 +99,7 @@ class Renderer: NSObject, MTKViewDelegate {
     var projectilePipeline: MTLRenderPipelineState?
     let startTime = CFAbsoluteTimeGetCurrent()
     var cloudsEnabled = false
+    var meshExtractionMode: MeshExtractionMode = .marchingCubes
     
     // Floating fragments
     var floatingFragments: [FloatingFragment] = []
@@ -175,6 +181,7 @@ class Renderer: NSObject, MTKViewDelegate {
     var raycastPipeline: MTLComputePipelineState
     var clearCounterPipeline: MTLComputePipelineState
     var marchingCubesPipeline: MTLComputePipelineState
+    var dualContourPipeline: MTLComputePipelineState
     var buildIndirectArgsPipeline: MTLComputePipelineState
     
     // Connected Component Analysis pipelines
@@ -568,6 +575,7 @@ class Renderer: NSObject, MTKViewDelegate {
             raycastPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "raycastKernel")!)
             clearCounterPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "clearVertexCounter")!)
             marchingCubesPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "marchingCubes")!)
+            dualContourPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "dualContour")!)
             buildIndirectArgsPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "buildIndirectArgs")!)
             
             // Connected Component Analysis pipelines
@@ -600,8 +608,8 @@ class Renderer: NSObject, MTKViewDelegate {
         fragmentDensitiesBuffer = device.makeBuffer(length: fragVoxelCount * MemoryLayout<Float>.stride, options: .storageModeShared)
         fragmentParamsBuffer = device.makeBuffer(length: 16 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
         fragmentVoxelParamsBuffer = device.makeBuffer(length: MemoryLayout<VoxelParams>.stride, options: .storageModeShared)
-        // Fragment mesh buffers (enough for a 16^3 grid)
-        let fragMaxVertices = 3 * 5 * fragVoxelCount  // ~5 triangles per voxel max
+        // Dual contour can emit up to 3 quads (18 vertices) per active cell.
+        let fragMaxVertices = 18 * fragVoxelCount
         fragmentVertexBuffer = device.makeBuffer(length: fragMaxVertices * MemoryLayout<VoxelVertex>.stride, options: .storageModeShared)
         fragmentCounterBuffer = device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
         fragmentIndirectArgsBuffer = device.makeBuffer(length: MemoryLayout<MTLDrawPrimitivesIndirectArguments>.stride, options: .storageModeShared)
@@ -1276,7 +1284,7 @@ class Renderer: NSObject, MTKViewDelegate {
                         if let fragVoxelParams = fragmentVoxelParamsBuffer {
                             var params = VoxelParams(
                                 size: dstSize,
-                                maxVertexCount: UInt32(3 * 5 * Int(fragmentGridSize * fragmentGridSize * fragmentGridSize)),
+                                maxVertexCount: 18 * dstSize * dstSize * dstSize,
                                 chunkSize: dstSize,
                                 chunkStride: dstSize - 1,
                                 chunkOrigin: SIMD3<UInt32>(0, 0, 0),
@@ -1296,8 +1304,8 @@ class Renderer: NSObject, MTKViewDelegate {
                                                        threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
                         computeEncoder.barrier(afterEncoderStages: .dispatch, beforeEncoderStages: .dispatch, visibilityOptions: .device)
                         
-                        // Run marching cubes on fragment
-                        computeEncoder.setComputePipelineState(marchingCubesPipeline)
+                        // Extract fragment mesh with the active surface mode.
+                        computeEncoder.setComputePipelineState(activeMeshExtractionPipeline())
                         let fragCellCount = Int(dstSize - 1)
                         if fragCellCount > 0 {
                             let fragMcGrid = MTLSize(width: fragCellCount, height: fragCellCount, depth: fragCellCount)
@@ -1367,7 +1375,7 @@ class Renderer: NSObject, MTKViewDelegate {
 
                 computeEncoder.barrier(afterEncoderStages: MTLStages.dispatch, beforeEncoderStages: MTLStages.dispatch, visibilityOptions: .device)
 
-                computeEncoder.setComputePipelineState(marchingCubesPipeline)
+                computeEncoder.setComputePipelineState(activeMeshExtractionPipeline())
                 let cellCount = Int(job.chunkVoxelSize - 1)
                 let mcGrid = MTLSize(width: cellCount, height: cellCount, depth: cellCount)
                 computeEncoder.dispatchThreads(threadsPerGrid: mcGrid, threadsPerThreadgroup: threadsPerGroup)
@@ -1558,6 +1566,17 @@ class Renderer: NSObject, MTKViewDelegate {
         }
         pendingVoxelResolution = clamped
         needsVoxelInit = true
+#endif
+    }
+
+    @MainActor
+    func requestMeshExtractionMode(_ mode: MeshExtractionMode) {
+#if !targetEnvironment(simulator)
+        if meshExtractionMode == mode {
+            return
+        }
+        meshExtractionMode = mode
+        markAllChunksDirty()
 #endif
     }
 
@@ -1764,6 +1783,10 @@ class Renderer: NSObject, MTKViewDelegate {
             return voxelsPerAxis
         }
         return chunkSize
+    }
+
+    private func activeMeshExtractionPipeline() -> MTLComputePipelineState {
+        meshExtractionMode == .dualContour ? dualContourPipeline : marchingCubesPipeline
     }
 
     private func updateSlotParams(slotIndex: Int, chunkIndex: Int, chunkVoxelSize: UInt32) {
