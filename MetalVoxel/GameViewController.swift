@@ -131,6 +131,15 @@ class GameViewController: UIViewController {
         }
         resolutionControl.addTarget(self, action: #selector(resolutionChanged(_:)), for: .valueChanged)
 
+        let meshModeLabel = UILabel()
+        meshModeLabel.text = "Mesh Mode"
+        meshModeLabel.textColor = .white
+        meshModeLabel.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+
+        let meshModeControl = UISegmentedControl(items: ["Marching", "Dual"])
+        meshModeControl.selectedSegmentIndex = renderer.meshExtractionMode == .dualContour ? 1 : 0
+        meshModeControl.addTarget(self, action: #selector(meshModeChanged(_:)), for: .valueChanged)
+
         let modeLabel = UILabel()
         modeLabel.text = "Interaction Mode"
         modeLabel.textColor = .white
@@ -172,7 +181,7 @@ class GameViewController: UIViewController {
         removeFragmentButton = btn
 
         // Stack View Order: ... Cloud -> AutoCC -> RemoveFragment
-        let stack = UIStackView(arrangedSubviews: [resolutionLabel, resolutionControl, modeLabel, modeControl, cloudControl, autoCCStack, btn])
+        let stack = UIStackView(arrangedSubviews: [resolutionLabel, resolutionControl, meshModeLabel, meshModeControl, modeLabel, modeControl, cloudControl, autoCCStack, btn])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -203,6 +212,12 @@ class GameViewController: UIViewController {
     @objc private func modeChanged(_ sender: UISegmentedControl) {
         guard let renderer = renderer else { return }
         renderer.interactionType = sender.selectedSegmentIndex == 0 ? .direct : .projectile
+    }
+
+    @objc private func meshModeChanged(_ sender: UISegmentedControl) {
+        guard let renderer = renderer else { return }
+        let mode: MeshExtractionMode = sender.selectedSegmentIndex == 0 ? .marchingCubes : .dualContour
+        renderer.requestMeshExtractionMode(mode)
     }
 
     @objc private func cloudsChanged(_ sender: UISegmentedControl) {

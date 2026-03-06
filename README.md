@@ -18,7 +18,7 @@
 
 *   **Real-time Voxel Manipulation**:
     *   Carve matter dynamically using Signed Distance Fields (SDF) (subtractive edits).
-    *   Instant mesh regeneration using parallelized Marching Cubes on the GPU.
+    *   Instant mesh regeneration using GPU-side Marching Cubes or Dual Contouring.
 *   **Destruction & Debris**:
     *   **Connected Component Analysis (CCA)**: Detects detached voxel components on the GPU.
     *   **"Hero" Fragment Extraction**: The largest *removable* debris chunk (among the small components) is extracted into a separate mesh and animated with simple gravity + rotation.
@@ -41,10 +41,10 @@ The world is represented as a 3D grid of density values (`float`) stored in a `M
 *   **Iso-surface**: The surface is defined where density = 0.
 *   **Chunking**: The world is divided into chunks (e.g., 64³ voxels) to update only modified regions and to cap per‑chunk triangle counts (each chunk has its own vertex buffer + maxVertexCount budget).
 
-### 2. Marching Cubes on GPU
+### 2. Surface Extraction on GPU
 Mesh generation is fully parallelized:
 1.  **Clear Counter**: Reset vertex count.
-2.  **Marching Cubes Kernel**: Each thread processes a voxel cell. If the surface intersects the cell, it generates triangles based on the standard look-up table.
+2.  **Surface Kernel**: Each thread processes a voxel cell. Marching Cubes generates triangles from the lookup table, while Dual Contouring solves a per-cell feature point from Hermite samples and emits quads as two triangles.
     *   **Per‑chunk safety cap**: Each chunk writes into a bounded vertex buffer and is clamped by `maxVertexCount`, preventing runaway triangle growth on dense edits.
 3.  **Build Indirect Args**: A kernel constructs the `MTLDrawPrimitivesIndirectArguments` struct directly on the GPU, allowing the renderer to draw without reading back vertex counts to the CPU.
 
@@ -74,6 +74,7 @@ When an object is carved, parts of it may become detached. The CCA system handle
 
 ### UI Panel
 *   **Resolution**: Adjust voxel grid resolution (24³ to 256³).
+*   **Mesh Mode**: Switch between "Marching" and "Dual".
 *   **Interaction Mode**: Switch between "Direct" carving and "Projectile" shooting.
 *   **Clouds**: Toggle atmospheric cloud layer.
 *   **Remove Fragment**: Manually trigger the Connected Component Analysis.

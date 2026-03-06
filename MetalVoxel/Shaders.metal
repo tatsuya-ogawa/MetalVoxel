@@ -730,6 +730,223 @@ float3 getGradient(device const float *densities, constant VoxelParams &params, 
     return float3(dx, dy, dz);
 }
 
+constant ushort2 dualContourEdgeCorners[12] = {
+    ushort2(0, 1), ushort2(1, 2), ushort2(2, 3), ushort2(3, 0),
+    ushort2(4, 5), ushort2(5, 6), ushort2(6, 7), ushort2(7, 4),
+    ushort2(0, 4), ushort2(1, 5), ushort2(2, 6), ushort2(3, 7)
+};
+
+inline bool hasSignChange(float a, float b, float isoLevel) {
+    return (a < isoLevel) != (b < isoLevel);
+}
+
+inline bool solveSymmetric3x3(float a00,
+                              float a01,
+                              float a02,
+                              float a11,
+                              float a12,
+                              float a22,
+                              float3 b,
+                              thread float3 &solution) {
+    float c00 = a11 * a22 - a12 * a12;
+    float c01 = a02 * a12 - a01 * a22;
+    float c02 = a01 * a12 - a02 * a11;
+    float c11 = a00 * a22 - a02 * a02;
+    float c12 = a01 * a02 - a00 * a12;
+    float c22 = a00 * a11 - a01 * a01;
+
+    float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (fabs(det) <= 1e-6f) {
+        return false;
+    }
+
+    float invDet = 1.0f / det;
+    solution = float3((c00 * b.x + c01 * b.y + c02 * b.z) * invDet,
+                      (c01 * b.x + c11 * b.y + c12 * b.z) * invDet,
+                      (c02 * b.x + c12 * b.y + c22 * b.z) * invDet);
+    return all(isfinite(solution));
+}
+
+inline bool computeDualContourVertex(device const float *densities,
+                                     constant VoxelParams &params,
+                                     uint3 cell,
+                                     thread float3 &outPosition,
+                                     thread float3 &outNormal) {
+    uint size = params.size;
+    if (cell.x >= size - 1 || cell.y >= size - 1 || cell.z >= size - 1) {
+        return false;
+    }
+
+    float3 cornerPos[8];
+    float cornerVal[8];
+    float3 cornerGrad[8];
+
+    cornerPos[0] = gridPosition(cell.x, cell.y, cell.z, params);
+    cornerPos[1] = gridPosition(cell.x + 1, cell.y, cell.z, params);
+    cornerPos[2] = gridPosition(cell.x + 1, cell.y + 1, cell.z, params);
+    cornerPos[3] = gridPosition(cell.x, cell.y + 1, cell.z, params);
+    cornerPos[4] = gridPosition(cell.x, cell.y, cell.z + 1, params);
+    cornerPos[5] = gridPosition(cell.x + 1, cell.y, cell.z + 1, params);
+    cornerPos[6] = gridPosition(cell.x + 1, cell.y + 1, cell.z + 1, params);
+    cornerPos[7] = gridPosition(cell.x, cell.y + 1, cell.z + 1, params);
+
+    uint base = voxelIndex(cell.x, cell.y, cell.z, size);
+    uint row = size;
+    uint slice = size * size;
+    cornerVal[0] = densities[base];
+    cornerVal[1] = densities[base + 1];
+    cornerVal[2] = densities[base + 1 + row];
+    cornerVal[3] = densities[base + row];
+    cornerVal[4] = densities[base + slice];
+    cornerVal[5] = densities[base + slice + 1];
+    cornerVal[6] = densities[base + slice + 1 + row];
+    cornerVal[7] = densities[base + slice + row];
+
+    uint cubeIndex = 0;
+    if (cornerVal[0] < params.isoLevel) cubeIndex |= 1;
+    if (cornerVal[1] < params.isoLevel) cubeIndex |= 2;
+    if (cornerVal[2] < params.isoLevel) cubeIndex |= 4;
+    if (cornerVal[3] < params.isoLevel) cubeIndex |= 8;
+    if (cornerVal[4] < params.isoLevel) cubeIndex |= 16;
+    if (cornerVal[5] < params.isoLevel) cubeIndex |= 32;
+    if (cornerVal[6] < params.isoLevel) cubeIndex |= 64;
+    if (cornerVal[7] < params.isoLevel) cubeIndex |= 128;
+
+    if (cubeIndex == 0 || cubeIndex == 255) {
+        return false;
+    }
+
+    cornerGrad[0] = getGradient(densities, params, uint3(cell.x, cell.y, cell.z));
+    cornerGrad[1] = getGradient(densities, params, uint3(cell.x + 1, cell.y, cell.z));
+    cornerGrad[2] = getGradient(densities, params, uint3(cell.x + 1, cell.y + 1, cell.z));
+    cornerGrad[3] = getGradient(densities, params, uint3(cell.x, cell.y + 1, cell.z));
+    cornerGrad[4] = getGradient(densities, params, uint3(cell.x, cell.y, cell.z + 1));
+    cornerGrad[5] = getGradient(densities, params, uint3(cell.x + 1, cell.y, cell.z + 1));
+    cornerGrad[6] = getGradient(densities, params, uint3(cell.x + 1, cell.y + 1, cell.z + 1));
+    cornerGrad[7] = getGradient(densities, params, uint3(cell.x, cell.y + 1, cell.z + 1));
+
+    float3 massPoint = float3(0.0);
+    float3 normalSum = float3(0.0);
+    float3 atb = float3(0.0);
+    float a00 = 0.0;
+    float a01 = 0.0;
+    float a02 = 0.0;
+    float a11 = 0.0;
+    float a12 = 0.0;
+    float a22 = 0.0;
+    uint intersectionCount = 0;
+
+    for (uint edge = 0; edge < 12; ++edge) {
+        ushort2 corners = dualContourEdgeCorners[edge];
+        float v0 = cornerVal[corners.x];
+        float v1 = cornerVal[corners.y];
+        if (!hasSignChange(v0, v1, params.isoLevel)) {
+            continue;
+        }
+
+        float denom = v1 - v0;
+        float t = 0.5f;
+        if (fabs(denom) > 0.00001f) {
+            t = (params.isoLevel - v0) / denom;
+        }
+
+        float3 p = cornerPos[corners.x] + t * (cornerPos[corners.y] - cornerPos[corners.x]);
+        float3 grad = cornerGrad[corners.x] + t * (cornerGrad[corners.y] - cornerGrad[corners.x]);
+        float gradLengthSq = dot(grad, grad);
+        if (gradLengthSq <= 1e-10f) {
+            continue;
+        }
+
+        float3 planeNormal = grad * rsqrt(gradLengthSq);
+        float planeDistance = dot(planeNormal, p);
+
+        massPoint += p;
+        normalSum += -planeNormal;
+        atb += planeNormal * planeDistance;
+        a00 += planeNormal.x * planeNormal.x;
+        a01 += planeNormal.x * planeNormal.y;
+        a02 += planeNormal.x * planeNormal.z;
+        a11 += planeNormal.y * planeNormal.y;
+        a12 += planeNormal.y * planeNormal.z;
+        a22 += planeNormal.z * planeNormal.z;
+        intersectionCount += 1;
+    }
+
+    if (intersectionCount == 0) {
+        return false;
+    }
+
+    massPoint /= float(intersectionCount);
+    float regularization = 0.01f * float(intersectionCount);
+    a00 += regularization;
+    a11 += regularization;
+    a22 += regularization;
+    atb += massPoint * regularization;
+
+    float3 solution = massPoint;
+    if (!solveSymmetric3x3(a00, a01, a02, a11, a12, a22, atb, solution)) {
+        solution = massPoint;
+    }
+
+    float3 cellMin = gridPosition(cell.x, cell.y, cell.z, params);
+    float3 cellMax = cellMin + float3(params.voxelSize);
+    outPosition = clamp(solution, cellMin, cellMax);
+
+    float normalLengthSq = dot(normalSum, normalSum);
+    if (normalLengthSq <= 1e-10f) {
+        outNormal = float3(0.0, 1.0, 0.0);
+    } else {
+        outNormal = normalize(normalSum);
+    }
+    return true;
+}
+
+inline void writeDualContourQuad(device VoxelVertex *outVertices,
+                                 device atomic_uint *counter,
+                                 constant VoxelParams &params,
+                                 float3 p0,
+                                 float3 p1,
+                                 float3 p2,
+                                 float3 p3,
+                                 float3 n0,
+                                 float3 n1,
+                                 float3 n2,
+                                 float3 n3) {
+    float3 triNormalA = cross(p1 - p0, p2 - p0);
+    float3 triNormalB = cross(p2 - p0, p3 - p0);
+    float areaSq = dot(triNormalA, triNormalA) + dot(triNormalB, triNormalB);
+    if (areaSq <= 1e-12f) {
+        return;
+    }
+
+    float3 avgNormal = n0 + n1 + n2 + n3;
+    if (dot(avgNormal, avgNormal) <= 1e-10f) {
+        avgNormal = triNormalA + triNormalB;
+    }
+    bool flip = dot(triNormalA + triNormalB, avgNormal) < 0.0f;
+
+    uint writeIndex = atomic_fetch_add_explicit(counter, 6u, memory_order_relaxed);
+    if (writeIndex + 5u >= params.maxVertexCount) {
+        return;
+    }
+
+    if (!flip) {
+        outVertices[writeIndex + 0] = { p0, n0 };
+        outVertices[writeIndex + 1] = { p1, n1 };
+        outVertices[writeIndex + 2] = { p2, n2 };
+        outVertices[writeIndex + 3] = { p0, n0 };
+        outVertices[writeIndex + 4] = { p2, n2 };
+        outVertices[writeIndex + 5] = { p3, n3 };
+    } else {
+        outVertices[writeIndex + 0] = { p0, n0 };
+        outVertices[writeIndex + 1] = { p2, n2 };
+        outVertices[writeIndex + 2] = { p1, n1 };
+        outVertices[writeIndex + 3] = { p0, n0 };
+        outVertices[writeIndex + 4] = { p3, n3 };
+        outVertices[writeIndex + 5] = { p2, n2 };
+    }
+}
+
 kernel void marchingCubes(device const float *densities [[buffer(BufferIndexVoxelDensities)]],
                           constant VoxelParams &params [[buffer(BufferIndexVoxelParams)]],
                           device VoxelVertex *outVertices [[buffer(BufferIndexVoxelVertices)]],
@@ -838,6 +1055,70 @@ kernel void marchingCubes(device const float *densities [[buffer(BufferIndexVoxe
         outVertices[writeIndex + 0] = { a, na };
         outVertices[writeIndex + 1] = { b, nb };
         outVertices[writeIndex + 2] = { c, nc };
+    }
+}
+
+kernel void dualContour(device const float *densities [[buffer(BufferIndexVoxelDensities)]],
+                        constant VoxelParams &params [[buffer(BufferIndexVoxelParams)]],
+                        device VoxelVertex *outVertices [[buffer(BufferIndexVoxelVertices)]],
+                        device atomic_uint *counter [[buffer(BufferIndexVertexCounter)]],
+                        uint3 gid [[thread_position_in_grid]]) {
+    uint size = params.size;
+    uint chunkLimit = params.chunkSize > 0 ? params.chunkSize - 1 : size - 1;
+    if (gid.x >= chunkLimit || gid.y >= chunkLimit || gid.z >= chunkLimit) {
+        return;
+    }
+
+    uint3 v = params.chunkOrigin + gid;
+    if (v.x >= size - 1 || v.y >= size - 1 || v.z >= size - 1) {
+        return;
+    }
+
+    uint base = voxelIndex(v.x, v.y, v.z, size);
+    uint row = size;
+    uint slice = size * size;
+    float d000 = densities[base];
+    float d100 = densities[base + 1];
+    float d010 = densities[base + row];
+    float d001 = densities[base + slice];
+
+    if (v.y > 0 && v.z > 0 && hasSignChange(d000, d100, params.isoLevel)) {
+        float3 p0, p1, p2, p3;
+        float3 n0, n1, n2, n3;
+        bool valid =
+            computeDualContourVertex(densities, params, uint3(v.x, v.y - 1, v.z - 1), p0, n0) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y, v.z - 1), p1, n1) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y, v.z), p2, n2) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y - 1, v.z), p3, n3);
+        if (valid) {
+            writeDualContourQuad(outVertices, counter, params, p0, p1, p2, p3, n0, n1, n2, n3);
+        }
+    }
+
+    if (v.x > 0 && v.z > 0 && hasSignChange(d000, d010, params.isoLevel)) {
+        float3 p0, p1, p2, p3;
+        float3 n0, n1, n2, n3;
+        bool valid =
+            computeDualContourVertex(densities, params, uint3(v.x - 1, v.y, v.z - 1), p0, n0) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y, v.z - 1), p1, n1) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y, v.z), p2, n2) &&
+            computeDualContourVertex(densities, params, uint3(v.x - 1, v.y, v.z), p3, n3);
+        if (valid) {
+            writeDualContourQuad(outVertices, counter, params, p0, p1, p2, p3, n0, n1, n2, n3);
+        }
+    }
+
+    if (v.x > 0 && v.y > 0 && hasSignChange(d000, d001, params.isoLevel)) {
+        float3 p0, p1, p2, p3;
+        float3 n0, n1, n2, n3;
+        bool valid =
+            computeDualContourVertex(densities, params, uint3(v.x - 1, v.y - 1, v.z), p0, n0) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y - 1, v.z), p1, n1) &&
+            computeDualContourVertex(densities, params, uint3(v.x, v.y, v.z), p2, n2) &&
+            computeDualContourVertex(densities, params, uint3(v.x - 1, v.y, v.z), p3, n3);
+        if (valid) {
+            writeDualContourQuad(outVertices, counter, params, p0, p1, p2, p3, n0, n1, n2, n3);
+        }
     }
 }
 
